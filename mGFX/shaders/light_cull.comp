@@ -1,0 +1,150 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 9, local_size_z = 1) in;
+
+const uint GRID_X = 16;
+const uint GRID_Y = 9;
+const uint GRID_Z = 24;
+const uint MAX_LIGHTS_PER_CLUSTER = 128;
+
+struct GPULight {
+    vec4 positionKind;
+    vec4 colorRadiance;
+    vec4 spotParams;
+    vec4 auxiliary;
+    vec4 areaRight;
+    vec4 areaUp;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer LightsBlock {
+    uint activeCount;
+    uint _pad[3];
+    GPULight lights[];
+} inLights;
+
+struct Cluster {
+    uint offset;
+    uint count;
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer ClusterGrid {
+    Cluster clusters[];
+};
+
+layout(std430, set = 0, binding = 2) buffer ClusterIndices {
+    uint globalIndexCount; // index 0 is atomic counter
+    uint indices[];
+} outIndices;
+
+layout(push_constant) uniform PushConstants {
+    mat4 view;
+    mat4 invProj;
+    uvec2 screenDims;
+    float zNear;
+    float zFar;
+    float scale;
+    float bias;
+} pc;
+
+vec4 clipToView(vec4 clip) {
+    vec4 viewPos = pc.invProj * clip;
+    return viewPos / viewPos.w;
+}
+
+vec4 screen2View(vec4 screen) {
+    vec2 texCoord = screen.xy / vec2(pc.screenDims);
+    vec4 clip = vec4(vec2(texCoord.x, texCoord.y) * 2.0 - 1.0, screen.z, screen.w);
+    return clipToView(clip);
+}
+
+// Check sphere vs AABB in view space
+bool testSphereAABB(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax) {
+    vec3 p = clamp(center, aabbMin, aabbMax);
+    vec3 v = center - p;
+    return dot(v, v) <= (radius * radius);
+}
+
+void main() {
+    uint clusterIdx = gl_GlobalInvocationID.x + 
+                      gl_GlobalInvocationID.y * GRID_X + 
+                      gl_GlobalInvocationID.z * GRID_X * GRID_Y;
+
+    if (clusterIdx >= GRID_X * GRID_Y * GRID_Z) return;
+
+    // globalIndexCount is reset host-side (vkCmdFillBuffer) before this
+    // dispatch. Resetting it from one thread here would race the atomicAdd
+    // of other workgroups — barrier() only synchronises within a workgroup.
+
+    // Calculate cluster min and max in screen space
+    vec2 tileSize = vec2(pc.screenDims) / vec2(GRID_X, GRID_Y);
+    
+    vec2 minPx = vec2(gl_GlobalInvocationID.xy) * tileSize;
+    vec2 maxPx = vec2(gl_GlobalInvocationID.xy + 1) * tileSize;
+
+    // View space depth for this slice
+    float sliceNear = pc.zNear * pow(pc.zFar / pc.zNear, float(gl_GlobalInvocationID.z) / float(GRID_Z));
+    float sliceFar  = pc.zNear * pow(pc.zFar / pc.zNear, float(gl_GlobalInvocationID.z + 1) / float(GRID_Z));
+
+    // Calculate cluster AABB in view space by unprojecting 4 corners at near and far
+    // Simplification for bounds:
+    vec3 minXYZ = vec3(1e9);
+    vec3 maxXYZ = vec3(-1e9);
+
+    vec4 corners[8];
+    corners[0] = screen2View(vec4(minPx.x, minPx.y, 0.0, 1.0));
+    corners[1] = screen2View(vec4(maxPx.x, minPx.y, 0.0, 1.0));
+    corners[2] = screen2View(vec4(minPx.x, maxPx.y, 0.0, 1.0));
+    corners[3] = screen2View(vec4(maxPx.x, maxPx.y, 0.0, 1.0));
+    
+    // Scale by depth
+    for(int i=0; i<4; i++) {
+        vec3 ray = normalize(corners[i].xyz);
+        vec3 nearPos = ray * (sliceNear / abs(ray.z));
+        vec3 farPos = ray * (sliceFar / abs(ray.z));
+        
+        minXYZ = min(minXYZ, nearPos);
+        minXYZ = min(minXYZ, farPos);
+        maxXYZ = max(maxXYZ, nearPos);
+        maxXYZ = max(maxXYZ, farPos);
+    }
+
+    // Shared list of light indices for this cluster
+    uint visibleLights[MAX_LIGHTS_PER_CLUSTER];
+    uint visibleCount = 0;
+
+    uint activeCount = inLights.activeCount;
+    for (uint i = 0; i < activeCount && visibleCount < MAX_LIGHTS_PER_CLUSTER; ++i) {
+        GPULight light = inLights.lights[i];
+        int kind = int(light.positionKind.w);
+        
+        if (kind < 0) continue;
+        
+        if (kind == 0) {
+            // Directional light always intersects
+            visibleLights[visibleCount++] = i;
+        } else {
+            // Point or Spot: test bounding sphere
+            vec3 worldPos = light.positionKind.xyz;
+            vec3 viewPos = (pc.view * vec4(worldPos, 1.0)).xyz;
+            float radius = light.auxiliary.y; // Range
+            
+            // If range is 0 (infinite), fallback to large radius
+            if (radius <= 0.0) radius = 1000.0;
+            
+            if (testSphereAABB(viewPos, radius, minXYZ, maxXYZ)) {
+                visibleLights[visibleCount++] = i;
+            }
+        }
+    }
+
+    // Allocate space in global index buffer
+    uint offset = atomicAdd(outIndices.globalIndexCount, visibleCount);
+
+    // Write to global buffer
+    for (uint i = 0; i < visibleCount; ++i) {
+        outIndices.indices[offset + i] = visibleLights[i];
+    }
+
+    clusters[clusterIdx].offset = offset;
+    clusters[clusterIdx].count = visibleCount;
+}

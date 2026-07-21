@@ -1,0 +1,52 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Note: accum is bound at binding 1
+layout(set = 1, binding = 1, rgba16f) uniform image3D outAccum;
+layout(set = 1, binding = 0, rgba16f) uniform readonly image3D inInject;
+
+layout(set = 0, binding = 2) uniform ViewBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    mat4 invViewProj;
+    vec4 cameraPos;
+} view;
+
+const float Z_NEAR = 0.1;
+const float Z_FAR = 100.0;
+const ivec3 GRID_SIZE = ivec3(160, 90, 64);
+
+float getSliceDepth(float zSlice) {
+    return Z_NEAR * pow(Z_FAR / Z_NEAR, zSlice);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= GRID_SIZE.x || coord.y >= GRID_SIZE.y) return;
+
+    vec4 accum = vec4(0.0, 0.0, 0.0, 1.0); // rgb = scattered light, a = transmittance
+    
+    float lastDepth = getSliceDepth(0.0);
+
+    for (int z = 0; z < GRID_SIZE.z; ++z) {
+        ivec3 fetchCoord = ivec3(coord.x, coord.y, z);
+        vec4 sliceProps = imageLoad(inInject, fetchCoord); // rgb = scattering, a = extinction
+        
+        float currentDepth = getSliceDepth(float(z + 1) / float(GRID_SIZE.z));
+        float stepSize = currentDepth - lastDepth;
+        lastDepth = currentDepth;
+        
+        // Accumulation math
+        float transmittance = exp(-sliceProps.a * stepSize);
+        vec3 scattering = sliceProps.rgb * stepSize;
+        
+        // Add scattered light attenuated by previous transmittance
+        accum.rgb += scattering * accum.a;
+        accum.a *= transmittance;
+        
+        imageStore(outAccum, fetchCoord, accum);
+    }
+}

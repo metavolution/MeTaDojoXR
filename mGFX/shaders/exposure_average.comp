@@ -1,0 +1,64 @@
+#version 460
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 1, std430) buffer HistogramBlock {
+    uint bins[256];
+};
+
+layout(set = 0, binding = 2, std430) buffer ExposureBlock {
+    float currentExposure;
+};
+
+layout(push_constant) uniform Push {
+    float minLogLum;
+    float inverseLogLumRange;
+    float timeDelta;
+} pc;
+
+shared uint sharedBins[256];
+shared uint sharedCounts[256];
+
+void main() {
+    uint localIndex = gl_LocalInvocationIndex;
+    uint count = bins[localIndex];
+    
+    // Clear the bin for the next frame
+    bins[localIndex] = 0;
+
+    sharedCounts[localIndex] = count;
+    sharedBins[localIndex] = count * localIndex;
+    
+    barrier();
+
+    // Parallel reduction
+    for (uint cutoff = 128; cutoff > 0; cutoff /= 2) {
+        if (localIndex < cutoff) {
+            sharedCounts[localIndex] += sharedCounts[localIndex + cutoff];
+            sharedBins[localIndex] += sharedBins[localIndex + cutoff];
+        }
+        barrier();
+    }
+    
+    if (localIndex == 0) {
+        float numPixels = max(float(sharedCounts[0]), 1.0);
+        float avgBin = float(sharedBins[0]) / numPixels;
+        
+        float weightedLogLum = (avgBin / 255.0) / pc.inverseLogLumRange + pc.minLogLum;
+        float avgLum = exp2(weightedLogLum);
+        
+        // Key value (middle gray)
+        float keyValue = 0.18;
+        float targetExposure = keyValue / max(avgLum, 0.0001);
+        
+        // Temporal adaptation
+        float speed = 2.0; // Adaptation speed
+        float exposure = currentExposure;
+        if (exposure <= 0.0) {
+            exposure = targetExposure;
+        } else {
+            exposure = exposure + (targetExposure - exposure) * (1.0 - exp(-pc.timeDelta * speed));
+        }
+        
+        currentExposure = exposure;
+    }
+}

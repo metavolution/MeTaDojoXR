@@ -1,0 +1,10 @@
+--- include/mgfx/Engine.h
++++ include/mgfx/Engine.h
+@@ -315,6 +315,7 @@
+     friend class Drawable;
+     friend class MeshPass;
+     friend class ScenePass;
++    friend class FrameOrchestrator;
+     friend class TextPass;
+ 
+ 

@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform sampler2D inDepth;
+layout(set = 1, binding = 1, r8) uniform writeonly image2D outMask;
+
+layout(set = 0, binding = 1) uniform LightsBlock {
+    int   numLights;
+    int   _pad0;
+    int   _pad1;
+    int   _pad2;
+    vec4  ambientLight;
+    // Data mocks for light dir
+    vec4 data[1]; 
+} lights;
+
+layout(set = 0, binding = 2) uniform ViewBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    mat4 invViewProj;
+    vec4 cameraPos;
+} view;
+
+// Screen space raymarching parameters
+const float MAX_STEPS = 16.0;
+const float STEP_SIZE = 0.01; // Screen space step size
+const float THICKNESS = 0.005; // Depth thickness threshold
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(inDepth, 0);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float depth = texture(inDepth, uv).r;
+    if (depth == 1.0) {
+        imageStore(outMask, coord, vec4(1.0));
+        return;
+    }
+
+    // Reconstruct View Space Position
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 vsPos = view.invProj * ndc;
+    vsPos.xyz /= vsPos.w;
+
+    // View space light direction (assuming directional light is at index 0 and data is world space)
+    vec3 wsLightDir = normalize(vec3(0.5, 1.0, 0.2)); // Mock directional light vector
+    vec3 vsLightDir = normalize((view.view * vec4(wsLightDir, 0.0)).xyz);
+
+    vec3 rayPos = vsPos.xyz;
+    vec3 rayDir = vsLightDir * STEP_SIZE;
+
+    float shadow = 1.0;
+    
+    // Raymarch
+    for (int i = 0; i < int(MAX_STEPS); ++i) {
+        rayPos += rayDir;
+        
+        // Project back to screen
+        vec4 sampleNdc = view.proj * vec4(rayPos, 1.0);
+        sampleNdc.xyz /= sampleNdc.w;
+        vec2 sampleUv = sampleNdc.xy * 0.5 + 0.5;
+        
+        if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) break;
+
+        float sampleDepth = texture(inDepth, sampleUv).r;
+        
+        // Un-project sample depth to view space Z
+        vec4 sampleVs = view.invProj * vec4(sampleNdc.xy, sampleDepth, 1.0);
+        float vsSampleZ = sampleVs.z / sampleVs.w;
+        
+        if (rayPos.z < vsSampleZ && rayPos.z > vsSampleZ - THICKNESS) {
+            shadow = 0.0;
+            break;
+        }
+    }
+
+    imageStore(outMask, coord, vec4(shadow));
+}

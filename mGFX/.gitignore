@@ -1,0 +1,52 @@
+# Build artifacts
+build/
+out/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+cmake_install.cmake
+install_manifest.txt
+Makefile
+compile_commands.json
+
+# Compiled shaders
+*.spv
+
+# IDE / editors
+.vscode/
+.vs/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Tooling runtime / scratch
+.metacli-runtime/
+.codex
+.cache/
+.ccache/
+
+# Third-party build trees (keep sources, ignore build outputs)
+third_party/**/build/
+third_party/**/cmake-build-*/
+
+# Logs / dumps
+*.log
+*.dmp
+core
+core.*

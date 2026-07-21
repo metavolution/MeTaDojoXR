@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D inDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D outDepth;
+
+layout(push_constant) uniform PushConstants {
+    vec2 invOutResolution;
+} pc;
+
+void main() {
+    ivec2 outPos = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(outDepth);
+    if (outPos.x >= outSize.x || outPos.y >= outSize.y) return;
+
+    vec2 uv = (vec2(outPos) + 0.5) * pc.invOutResolution;
+    
+    // We fetch the 4 texels from the previous mip level
+    // Assuming standard Z projection where 1.0 is far and 0.0 is near.
+    // We want the most conservative depth, which is the furthest one (max value).
+    // If mGFX uses reverse Z in the future, this should be min().
+    vec4 depths;
+    depths.x = textureOffset(inDepth, uv, ivec2(-1, -1)).r;
+    depths.y = textureOffset(inDepth, uv, ivec2( 1, -1)).r;
+    depths.z = textureOffset(inDepth, uv, ivec2(-1,  1)).r;
+    depths.w = textureOffset(inDepth, uv, ivec2( 1,  1)).r;
+    
+    float maxDepth = max(max(depths.x, depths.y), max(depths.z, depths.w));
+    
+    imageStore(outDepth, outPos, vec4(maxDepth, 0.0, 0.0, 0.0));
+}
